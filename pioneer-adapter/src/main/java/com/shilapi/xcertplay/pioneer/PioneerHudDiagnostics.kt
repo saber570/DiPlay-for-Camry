@@ -11,7 +11,7 @@ object PioneerHudDiagnostics {
 }
 
 internal class HudDiagnosticHistory {
-    private data class Entry(val elapsed: Long, val line: String)
+    private data class Entry(val elapsed: Long, val line: String, val bytes: Int)
     private val entries = ArrayDeque<Entry>()
     private var bytes = 0
     private var droppedEntries = 0L
@@ -26,10 +26,10 @@ internal class HudDiagnosticHistory {
         if (next == signature && lastSample != Long.MIN_VALUE && elapsed - lastSample < 1000) return
         signature = next; lastSample = elapsed
         val line = JSONObject().put("timeMs", wallTime).put("elapsedMs", elapsed)
-            .put("snapshot", JSONObject(state.toString())).toString()
+            .put("snapshot", state).toString()
         val size = line.toByteArray(Charsets.UTF_8).size
         if (size > MAX_BYTES) { droppedEntries++; return }
-        entries.addLast(Entry(elapsed, line)); bytes += size
+        entries.addLast(Entry(elapsed, line, size)); bytes += size
         while (entries.size > 256 || bytes > MAX_BYTES) { droppedEntries++; removeFirst() }
     }
     @Synchronized fun export(elapsed: Long): String {
@@ -42,6 +42,6 @@ internal class HudDiagnosticHistory {
         return header.toString() + "\n" + entries.joinToString("\n") { it.line }
     }
     private fun prune(now: Long) { while (entries.isNotEmpty() && now - entries.first().elapsed > 120_000) removeFirst() }
-    private fun removeFirst() { bytes -= entries.removeFirst().line.toByteArray(Charsets.UTF_8).size }
+    private fun removeFirst() { bytes -= entries.removeFirst().bytes }
     companion object { private const val MAX_BYTES = 512 * 1024 }
 }

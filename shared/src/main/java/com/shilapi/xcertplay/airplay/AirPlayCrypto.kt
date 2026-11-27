@@ -128,12 +128,17 @@ object AirPlayCrypto {
         nonce: ByteArray,
         ciphertextAndTag: ByteArray,
         aad: ByteArray = ByteArray(0),
-    ): ByteArray = if (useNativeChacha)
-        com.shilapi.xcertplay.pioneer.PioneerNativeCrypto.transform(false, key, nonce, ciphertextAndTag, aad)
-        else platformChacha(Cipher.DECRYPT_MODE, key, nonce, ciphertextAndTag, aad)
-        ?: chachaOpenBouncyCastle(key, nonce, ciphertextAndTag, aad).also {
-            platformState.get()?.implementation = "BouncyCastle"
-        }
+        offset: Int = 0,
+        length: Int = ciphertextAndTag.size - offset,
+    ): ByteArray {
+        require(offset >= 0 && length >= 0 && offset <= ciphertextAndTag.size - length)
+        return if (useNativeChacha)
+            com.shilapi.xcertplay.pioneer.PioneerNativeCrypto.transformSlice(false, key, nonce, ciphertextAndTag, aad, offset, length)
+        else platformChacha(Cipher.DECRYPT_MODE, key, nonce, ciphertextAndTag, aad, offset = offset, length = length)
+            ?: chachaOpenBouncyCastle(key, nonce, ciphertextAndTag, aad, offset, length).also {
+                platformState.get()?.implementation = "BouncyCastle"
+            }
+    }
 
     /**
      * Null when the platform has no ChaCha20-Poly1305 or refuses this use of it (a desktop JDK rejects
@@ -146,18 +151,20 @@ object AirPlayCrypto {
         input: ByteArray,
         aad: ByteArray,
         useDirectBuffers: Boolean = Build.VERSION.SDK_INT >= 31,
+        offset: Int = 0,
+        length: Int = input.size - offset,
     ): ByteArray? {
         val state = platformState.get() ?: return null
         return try {
             val cipher = state.cipher
             cipher.init(mode, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(nonce))
             if (aad.isNotEmpty()) cipher.updateAAD(aad)
-            if (!useDirectBuffers) return cipher.doFinal(input).also { state.implementation = cipher.provider.name }
-            val source = sized(state.input, input.size).also {
+            if (!useDirectBuffers) return cipher.doFinal(input, offset, length).also { state.implementation = cipher.provider.name }
+            val source = sized(state.input, length).also {
                 if (it.capacity() <= MAX_RETAINED_BUFFER) state.input = it
             }
-            source.put(input).flip()
-            val target = sized(state.output, cipher.getOutputSize(input.size).coerceAtLeast(0)).also {
+            source.put(input, offset, length).flip()
+            val target = sized(state.output, cipher.getOutputSize(length).coerceAtLeast(0)).also {
                 if (it.capacity() <= MAX_RETAINED_BUFFER) state.output = it
             }
             val written = cipher.doFinal(source, target)
@@ -196,11 +203,13 @@ object AirPlayCrypto {
         nonce: ByteArray,
         ciphertextAndTag: ByteArray,
         aad: ByteArray = ByteArray(0),
+        offset: Int = 0,
+        length: Int = ciphertextAndTag.size - offset,
     ): ByteArray {
         val cipher = ChaCha20Poly1305()
         cipher.init(false, AEADParameters(KeyParameter(key), MAC_BITS, nonce, aad))
-        val output = ByteArray(cipher.getOutputSize(ciphertextAndTag.size))
-        val processed = cipher.processBytes(ciphertextAndTag, 0, ciphertextAndTag.size, output, 0)
+        val output = ByteArray(cipher.getOutputSize(length))
+        val processed = cipher.processBytes(ciphertextAndTag, offset, length, output, 0)
         val finalized = cipher.doFinal(output, processed)
         val outputLength = processed + finalized
         return if (outputLength == output.size) output else output.copyOf(outputLength)

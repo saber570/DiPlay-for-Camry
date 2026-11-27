@@ -74,8 +74,8 @@ object BydNavigationOutputs {
         useStandalone = BydStandaloneHudOutput.available(app)
         if (useStandalone) standalone.start { BydStandaloneNavigationBridge.initialize(app) }
         else {
-            hud.start { BydHudBridge.initialize(app) }
-            cluster.start { BydClusterBridge.initialize(app) }
+            if (BydHudBridge.available(app)) hud.start { BydHudBridge.initialize(app) }
+            if (BydClusterBridge.available(app)) cluster.start { BydClusterBridge.initialize(app) }
         }
         if (FceClusterBridge.available()) fceCluster.start { FceClusterBridge.initialize(app) }
         BydClusterMapPause.initialize(app)

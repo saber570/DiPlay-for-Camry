@@ -78,7 +78,7 @@ internal object BydHudBridge {
         if (context == null) context = appContext.applicationContext
         // This is optional BYD-only integration. Do not start a 300ms retry
         // loop on generic Android tablets that lack the SOME/IP gateway.
-        if (!someIpServiceAvailable(appContext)) return@synchronized
+        if (!available(appContext)) return@synchronized
         bindLocked()
         if (!senderStarted) {
             senderStarted = true
@@ -166,7 +166,7 @@ internal object BydHudBridge {
         }.onFailure { Log.w(TAG, "HUD icons unavailable", it) }.getOrDefault(emptyMap())
     }
 
-    private fun someIpServiceAvailable(appContext: Context): Boolean = try {
+    fun available(appContext: Context): Boolean = try {
         appContext.packageManager.getServiceInfo(
             ComponentName(SOMEIP_PACKAGE, SOMEIP_CLASS),
             0,

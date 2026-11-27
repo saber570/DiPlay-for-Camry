@@ -19,6 +19,23 @@ class AirPlayCryptoChachaTest {
     private val random = Random(7)
     private fun bytes(size: Int) = random.nextBytes(size)
 
+    @Test fun decryptsOnlyTheRequestedSlice() {
+        val key = bytes(32)
+        val nonce = AirPlayCrypto.nonce64(42)
+        val aad = bytes(8)
+        val plain = bytes(1024)
+        val sealed = AirPlayCrypto.chachaSealBouncyCastle(key, nonce, plain, aad)
+        val packet = bytes(12) + sealed + bytes(8)
+        assertArrayEquals(plain, AirPlayCrypto.chachaOpen(key, nonce, packet, aad, 12, sealed.size))
+        assertArrayEquals(plain, AirPlayCrypto.chachaOpenBouncyCastle(key, nonce, packet, aad, 12, sealed.size))
+        for (direct in listOf(false, true)) {
+            assertArrayEquals(plain, AirPlayCrypto.platformChacha(Cipher.DECRYPT_MODE, key, nonce,
+                packet, aad, direct, 12, sealed.size))
+        }
+        packet[12 + sealed.lastIndex] = (packet[12 + sealed.lastIndex].toInt() xor 1).toByte()
+        assertFails { AirPlayCrypto.chachaOpen(key, nonce, packet, aad, 12, sealed.size) }
+    }
+
     @Test fun rfc8439VectorSealsTheSame() {
         val key = hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")
         val nonce = hex("070000004041424344454647")

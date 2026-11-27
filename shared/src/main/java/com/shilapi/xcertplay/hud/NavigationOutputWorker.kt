@@ -12,6 +12,7 @@ internal class NavigationOutputWorker(name: String, private val clearOutput: () 
         override fun run() { runCatching(action) }
     }
     private var accepting = false
+    private var started = false
     @Volatile var stopReason = "not_started"
         private set
     @Volatile var overflowCount = 0L
@@ -21,7 +22,7 @@ internal class NavigationOutputWorker(name: String, private val clearOutput: () 
     /** Cleanup/recovery must remain possible after frame delivery has stopped. Never blocks callers. */
     @Synchronized fun maintenance(action: () -> Unit): Boolean = try {
         if (executor.queue.size >= 120) false // Reserve room for lifecycle and cleanup tasks.
-        else { executor.execute(Maintenance(action)); true }
+        else { started = true; executor.execute(Maintenance(action)); true }
     } catch (_: java.util.concurrent.RejectedExecutionException) { false }
 
     /** Frame backlog may be discarded; maintenance must survive session replacement. */
@@ -35,6 +36,7 @@ internal class NavigationOutputWorker(name: String, private val clearOutput: () 
     @Synchronized fun start(initialize: () -> Unit) {
         if (accepting) return
         accepting = true
+        started = true
         stopReason = ""
         resetQueue { clearOutput(); initialize() }
     }
@@ -54,6 +56,6 @@ internal class NavigationOutputWorker(name: String, private val clearOutput: () 
     @Synchronized fun clear(reason: String = "session_end") {
         accepting = false
         stopReason = reason
-        resetQueue(clearOutput)
+        if (started) resetQueue(clearOutput)
     }
 }

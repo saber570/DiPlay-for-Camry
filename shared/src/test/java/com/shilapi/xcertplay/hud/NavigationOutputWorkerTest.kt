@@ -7,6 +7,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NavigationOutputWorkerTest {
+    @Test fun `unused output does not run cleanup but maintenance recovery still does`() {
+        val calls = AtomicInteger()
+        val worker = NavigationOutputWorker("test-unused") { calls.incrementAndGet() }
+        worker.clear()
+        val executor = worker.javaClass.getDeclaredField("executor").apply { isAccessible = true }
+            .get(worker) as java.util.concurrent.ThreadPoolExecutor
+        assertEquals(0, executor.poolSize)
+        val recovered = CountDownLatch(1)
+        worker.maintenance { recovered.countDown() }
+        await(recovered)
+        worker.clear()
+        val finished = CountDownLatch(1)
+        worker.maintenance { finished.countDown() }
+        await(finished)
+        assertEquals(1, calls.get())
+    }
+
     private fun await(latch: CountDownLatch) = assertTrue(latch.await(3, TimeUnit.SECONDS))
 
     @Test fun `blocked HUD does not block caller or independent cluster`() {

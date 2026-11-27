@@ -19,6 +19,9 @@ data class AudioStreamId(val type: Int, val audioType: String)
 
 /** Rendering seam for the decrypted CarPlay media streams. */
 interface MediaSink {
+    /** Opt in only when the sink consumes independently owned decrypted payload arrays. */
+    val acceptsAudioPayload: Boolean get() = false
+    fun onAudioPayload(id: AudioStreamId, format: AudioFormat, payload: ByteArray, sample: Int) {}
     fun onVideoCodec(type: Int, codec: VideoCodec) {}
     fun onVideoConfig(type: Int, codecData: ByteArray) {}
     fun onVideoFrame(type: Int, naluBytes: ByteArray) {}
@@ -225,6 +228,8 @@ class CarPlayMediaEngine(
             )
         val (dataPort, controlPort) = audio.listen(
             object : AudioStream.Listener {
+                override val receivesPayload get() = sink.acceptsAudioPayload
+                override val capturesPackets get() = capture != null
                 override fun onStarted(firstSample: Int) {
                     meta.firstSample = firstSample
                     meta.originNs = System.nanoTime()
@@ -232,7 +237,7 @@ class CarPlayMediaEngine(
                     microphoneStart?.onDownlink()
                 }
 
-                override fun onRtp(rtp: ByteArray, sample: Int) {
+                private fun observeSample(sample: Int) {
                     meta.position.observeRtp(sample)
                     clockProbe.observe(sample, System.nanoTime())?.let { hz ->
                         session.logDebug(
@@ -241,7 +246,16 @@ class CarPlayMediaEngine(
                                 "measuredHz=$hz microphoneClockHz=${microphone?.opusClockRate ?: "none"}",
                         )
                     }
+                }
+
+                override fun onRtp(rtp: ByteArray, sample: Int) {
+                    observeSample(sample)
                     sink.onAudioRtp(streamId, format, rtp, sample)
+                }
+
+                override fun onPayload(payload: ByteArray, sample: Int) {
+                    observeSample(sample)
+                    sink.onAudioPayload(streamId, format, payload, sample)
                 }
 
                 override fun onPacket(

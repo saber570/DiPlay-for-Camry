@@ -49,6 +49,7 @@ internal object PioneerNavigationBridge {
     private var parsedAtMs = 0L
     private var parsedReceivedNs = 0L
     private var lastCheckpointMs = 0L
+    private val diagnosticPublication = HudDiagnosticPublication()
     private var lastType: Int? = null
     private val routeFrames = AtomicLong()
     private val maneuverFrames = AtomicLong()
@@ -412,15 +413,24 @@ internal object PioneerNavigationBridge {
 
     private fun publish() {
         val queue = worker.status()
+        val originalMap = mapOwnership?.snapshot()
+        val filter = originalMap?.optJSONObject("filter")
+        val idle = !queue.first || !configured.enabled
+        // A transition is immediate; steady active/idle metadata is sampled before building JSON.
+        val signature = listOf(reason, configured, last, lastError, clearPending, clearAttempts,
+            ownsOutput, relinquishedOutput, listenerError, queue.first, worker.stopReason,
+            worker.overflowCount, successes, failures, invalidFrames, policy.reason,
+            filter?.opt("error"), filter?.opt("ready"))
+        if (!diagnosticPublication.shouldPublish(signature, System.nanoTime(), idle)) return
         val displayed = last
-        PioneerDebugRuntime.navigationHudState = JSONObject().put("applicable", applicable)
+        val snapshot = JSONObject().put("applicable", applicable)
             .put("active", displayed != null).put("direction", displayed?.direction.orEmpty())
             .put("distanceMeters", displayed?.distance ?: 0).put("updatedAtMs", System.currentTimeMillis())
             .put("error", lastError ?: JSONObject.NULL).put("reason", reason)
             .put("clearPending", clearPending).put("clearAttempts", clearAttempts)
             .put("clearRetryExhausted", clearPending && clearAttempts >= 5)
             .put("outputMayRemain", ownsOutput || relinquishedOutput || clearPending)
-            .put("outputRelinquished", relinquishedOutput).put("originalMap", mapOwnership?.snapshot() ?: JSONObject.NULL)
+            .put("outputRelinquished", relinquishedOutput).put("originalMap", originalMap ?: JSONObject.NULL)
             .put("candidateAvailable", candidateAvailable).put("ownerPid", android.os.Process.myPid())
             .put("routeFrames", routeFrames.get()).put("maneuverFrames", maneuverFrames.get())
             .put("lastReceivedAtMs", receivedAtMs.get()).put("lastParsedAtMs", parsedAtMs)
@@ -451,12 +461,13 @@ internal object PioneerNavigationBridge {
             .put("estimatedSecondsToManeuver", policy.etaSeconds ?: JSONObject.NULL)
             .put("estimateReason", policy.estimateReason)
             .put("distanceResolutionMeters", policy.distanceResolutionMeters)
-            .put("displayVerified", false).toString()
-        com.shilapi.xcertplay.pioneer.PioneerHudDiagnostics.checkpoint(JSONObject(PioneerDebugRuntime.navigationHudState))
+            .put("displayVerified", false)
+        PioneerDebugRuntime.navigationHudState = snapshot.toString()
+        com.shilapi.xcertplay.pioneer.PioneerHudDiagnostics.checkpoint(snapshot)
         val now = System.currentTimeMillis()
-        if (now - lastCheckpointMs >= 5_000) {
+        if (PioneerHudCapture.isEnabled() && now - lastCheckpointMs >= 5_000) {
             lastCheckpointMs = now
-            PioneerHudCapture.event("checkpoint", JSONObject(PioneerDebugRuntime.navigationHudState))
+            PioneerHudCapture.event("checkpoint", snapshot)
         }
     }
 

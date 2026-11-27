@@ -78,8 +78,8 @@ class AudioRebufferDiagnosticsTest {
             val audioPacketClass = Class.forName("com.shilapi.xcertplay.media.AudioRenderer\$AudioPacket")
             val packetConstructor = audioPacketClass.declaredConstructors.first { it.parameterCount == 3 }
                 .apply { isAccessible = true }
-            val dummyRtp = ByteArray(12 + 100)
-            val packetInstance = packetConstructor.newInstance(dummyRtp, 0, System.nanoTime())
+            val dummyPayload = ByteArray(100)
+            val packetInstance = packetConstructor.newInstance(dummyPayload, 0, System.nanoTime())
 
             type.getDeclaredMethod("handle", audioPacketClass).apply { isAccessible = true }.invoke(renderer, packetInstance)
 
@@ -163,8 +163,8 @@ class AudioRebufferDiagnosticsTest {
             val audioPacketClass = Class.forName("com.shilapi.xcertplay.media.AudioRenderer\$AudioPacket")
             val packetConstructor = audioPacketClass.declaredConstructors.first { it.parameterCount == 3 }
                 .apply { isAccessible = true }
-            val dummyRtp = ByteArray(12 + 100)
-            val packetInstance = packetConstructor.newInstance(dummyRtp, 0, System.nanoTime())
+            val dummyPayload = ByteArray(100)
+            val packetInstance = packetConstructor.newInstance(dummyPayload, 0, System.nanoTime())
 
             @Suppress("UNCHECKED_CAST")
             val queue = get("queue") as java.util.concurrent.BlockingQueue<Any>
@@ -178,7 +178,7 @@ class AudioRebufferDiagnosticsTest {
                 // Submit one packet that fails to offer because queue is full
                 type.getDeclaredMethod("submit", ByteArray::class.java, Int::class.javaPrimitiveType)
                     .apply { isAccessible = true }
-                    .invoke(renderer, dummyRtp, 0)
+                    .invoke(renderer, dummyPayload, 0)
 
                 // Drain queue
                 queue.clear()

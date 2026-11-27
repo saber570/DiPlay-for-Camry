@@ -676,8 +676,15 @@ class AndroidMediaSink(
         if (format.audioType == "media") updateMediaAudio(id, true)
     }
 
+    override val acceptsAudioPayload: Boolean get() = true
+
     override fun onAudioRtp(id: AudioStreamId, format: AudioFormat, rtp: ByteArray, sample: Int) {
-        audioRenderer(id, format).submit(rtp, sample)
+        val renderer = audioRenderer(id, format)
+        if (rtp.size >= 12) renderer.submit(rtp.copyOfRange(12, rtp.size), sample)
+    }
+
+    override fun onAudioPayload(id: AudioStreamId, format: AudioFormat, payload: ByteArray, sample: Int) {
+        audioRenderer(id, format).submit(payload, sample)
     }
 
     override fun onAudioStopped(id: AudioStreamId) {
@@ -1121,12 +1128,13 @@ private class VideoDecoder(
     private val lwipSession = com.shilapi.xcertplay.pioneer.PioneerLwipRuntime.sessionId
     private val diagnosticSession = com.shilapi.xcertplay.pioneer.PioneerWiredSession.current?.id ?: lwipSession
     private val pioneerSession = com.shilapi.xcertplay.pioneer.PioneerWiredSession.sessionId
-    private val interactionProbe = if (streamType == MAIN_SCREEN_TYPE && statsLabel == null &&
+    private val interactionProbeApplicable = streamType == MAIN_SCREEN_TYPE && statsLabel == null &&
         (com.shilapi.xcertplay.pioneer.PioneerLwipRuntime.active ||
-            com.shilapi.xcertplay.pioneer.PioneerWiredSession.adaptationActive)) VideoInteractionProbe(diagnosticSession) else null
+            com.shilapi.xcertplay.pioneer.PioneerWiredSession.adaptationActive)
+    @Volatile private var interactionProbe: VideoInteractionProbe? = null
     private val firstRenderCallback = java.util.concurrent.atomic.AtomicBoolean(false)
     private val connectionRunId = com.shilapi.xcertplay.pioneer.PioneerConnectionTrace.runId
-    private val frameCallbackThread = interactionProbe?.let { android.os.HandlerThread("carplay-frame-probe") }
+    private var frameCallbackThread: android.os.HandlerThread? = null
     private var diagnosticFrameId = 0L
     private var queueObservedNs = 0L
     private var queuePeak = 0
@@ -1181,8 +1189,6 @@ private class VideoDecoder(
     @Volatile private var outputFailure: Exception? = null
 
     fun start() {
-        interactionProbe?.let { TouchLatencyProbe.attach(it) }
-        frameCallbackThread?.start()
         thread.start()
         outputThread?.start()
     }
@@ -1199,7 +1205,8 @@ private class VideoDecoder(
         // Pacing runs on the worker, in queue order: callbacks of a replaced stream may still deliver here.
         queue.offer(frame)
         val now = System.nanoTime()
-        if ((com.shilapi.xcertplay.pioneer.PioneerLwipRuntime.active || com.shilapi.xcertplay.pioneer.PioneerWiredSession.adaptationActive) && now-queueObservedNs > 1_000_000_000L) {
+        if (com.shilapi.xcertplay.pioneer.PioneerDiagnostics.enabled &&
+            (com.shilapi.xcertplay.pioneer.PioneerLwipRuntime.active || com.shilapi.xcertplay.pioneer.PioneerWiredSession.adaptationActive) && now-queueObservedNs > 1_000_000_000L) {
             val snapshot = queue.snapshot(); queuePeak = maxOf(queuePeak,snapshot.frames)
             com.shilapi.xcertplay.pioneer.PioneerDiagnostics.queue(diagnosticSession, "video-$streamType", snapshot.frames,snapshot.bytes,snapshot.oldestNs,queuePeak)
             queueObservedNs = now
@@ -1257,6 +1264,7 @@ private class VideoDecoder(
         }
         try {
             while (running) {
+                updateInteractionProbe()
                 val job = queue.poll(5)
                 // Keep the output gate closed until releaseDecoder retires the failed codec.
                 outputFailure?.let { failure -> onJobFailure("output", failure) }
@@ -1303,8 +1311,7 @@ private class VideoDecoder(
             // Worker shut down.
         } finally {
             running = false
-            interactionProbe?.close()
-            frameCallbackThread?.quitSafely()
+            stopInteractionProbe()
             releaseDecoder()
             outputThread?.let { output ->
                 output.interrupt()
@@ -1316,6 +1323,45 @@ private class VideoDecoder(
             queue.drain().forEach { (it as? VideoJob.DetachSurface)?.request?.complete(DetachOutcome.RELEASED) }
             runCatching { onExit(this) }
         }
+    }
+
+    // Decoder-worker owned, including debug-service toggles during an existing connection.
+    private fun updateInteractionProbe() {
+        val enabled = interactionProbeApplicable && com.shilapi.xcertplay.pioneer.PioneerDiagnostics.enabled
+        if (enabled == (interactionProbe != null)) return
+        if (!enabled) {
+            stopInteractionProbe()
+            return
+        }
+        val probe = VideoInteractionProbe(diagnosticSession)
+        val callbackThread = android.os.HandlerThread("carplay-frame-probe").apply { start() }
+        frameCallbackThread = callbackThread
+        interactionProbe = probe
+        TouchLatencyProbe.attach(probe)
+        decoder?.let(::observeRenderedFrames)
+    }
+
+    private fun observeRenderedFrames(observedCodec: MediaCodec) {
+        val probe = interactionProbe ?: return
+        val callbackThread = frameCallbackThread ?: return
+        runCatching {
+            observedCodec.setOnFrameRenderedListener({ source, ptsUs, nanoTime ->
+                if (source === decoder && interactionProbe === probe && probe.rendered(ptsUs, nanoTime) &&
+                    firstRenderCallback.compareAndSet(false, true)) {
+                    com.shilapi.xcertplay.pioneer.PioneerConnectionTrace.mark("first-frame-render-callback",
+                        "renderAtNs=$nanoTime callbackAtNs=${System.nanoTime()}", connectionRunId)
+                }
+            }, Handler(callbackThread.looper))
+        }.onFailure { report("frame-render-callback unavailable: ${it.javaClass.simpleName}; use Surface release timing") }
+    }
+
+    private fun stopInteractionProbe() {
+        val probe = interactionProbe ?: return
+        interactionProbe = null
+        runCatching { decoder?.setOnFrameRenderedListener(null, null) }
+        probe.close()
+        frameCallbackThread?.quitSafely()
+        frameCallbackThread = null
     }
 
     private fun onJobFailure(stage: String, error: Exception) {
@@ -1444,19 +1490,7 @@ private class VideoDecoder(
         }
         renderedFrameLogged = false
         submittedFrameLogged = false
-        configured?.codec?.let { observedCodec ->
-            frameCallbackThread?.let { callbackThread ->
-                runCatching {
-                    observedCodec.setOnFrameRenderedListener({ source, ptsUs, nanoTime ->
-                        if (source === decoder && interactionProbe?.rendered(ptsUs, nanoTime) == true &&
-                            firstRenderCallback.compareAndSet(false, true)) {
-                            com.shilapi.xcertplay.pioneer.PioneerConnectionTrace.mark("first-frame-render-callback",
-                                "renderAtNs=$nanoTime callbackAtNs=${System.nanoTime()}", connectionRunId)
-                        }
-                    }, Handler(callbackThread.looper))
-                }.onFailure { report("frame-render-callback unavailable: ${it.javaClass.simpleName}; use Surface release timing") }
-            }
-        }
+        configured?.codec?.let(::observeRenderedFrames)
         synchronized(outputLock) {
             decoder = configured?.codec
             outputLock.notifyAll()
@@ -2035,7 +2069,7 @@ private class AudioRenderer(
     private val diagnosticSession = com.shilapi.xcertplay.pioneer.PioneerWiredSession.current?.id ?: lwipSession
     private var queueObservedNs = 0L
     private var queuePeak = 0
-    private data class AudioPacket(val rtp: ByteArray, val sample: Int, val queuedNs: Long = System.nanoTime())
+    private data class AudioPacket(val payload: ByteArray, val sample: Int, val queuedNs: Long = System.nanoTime())
 
     private val pcmChannels = if (format.channels >= 2) 2 else 1
     private val voiceFilter = if (voiceFilter && format.sampleRate > 0) VoiceFilter(format.sampleRate, pcmChannels) else null
@@ -2128,10 +2162,10 @@ private class AudioRenderer(
         }
     }
 
-    fun submit(rtp: ByteArray, sample: Int) {
+    fun submit(payload: ByteArray, sample: Int) {
         if (started) {
             packetsReceived.incrementAndGet()
-            receivedBytes.addAndGet(rtp.size.toLong())
+            receivedBytes.addAndGet(payload.size.toLong() + 12)
             val now = System.nanoTime()
             val previous = lastArrivalNs.getAndSet(now)
             if (previous != 0L) maxArrivalGapMs.accumulateAndGet((now - previous) / 1_000_000L, ::maxOf)
@@ -2149,13 +2183,14 @@ private class AudioRenderer(
             }
         }
         val now = System.nanoTime()
-        if ((com.shilapi.xcertplay.pioneer.PioneerLwipRuntime.active || com.shilapi.xcertplay.pioneer.PioneerWiredSession.adaptationActive) && now-queueObservedNs > 1_000_000_000L) {
+        if (com.shilapi.xcertplay.pioneer.PioneerDiagnostics.enabled &&
+            (com.shilapi.xcertplay.pioneer.PioneerLwipRuntime.active || com.shilapi.xcertplay.pioneer.PioneerWiredSession.adaptationActive) && now-queueObservedNs > 1_000_000_000L) {
             queuePeak = maxOf(queuePeak,queue.size)
             com.shilapi.xcertplay.pioneer.PioneerDiagnostics.queue(diagnosticSession, "audio-${format.payloadType}-${format.audioType}",
-                queue.size, queue.sumOf { it.rtp.size.toLong() }, queue.peek()?.queuedNs ?: 0L, queuePeak)
+                queue.size, queue.sumOf { it.payload.size.toLong() }, queue.peek()?.queuedNs ?: 0L, queuePeak)
             queueObservedNs = now
         }
-        if (!started || !queue.offer(AudioPacket(rtp, sample))) {
+        if (!started || !queue.offer(AudioPacket(payload, sample))) {
             if (started) packetsDropped.incrementAndGet()
             if (started && !droppedPacketsLogged) {
                 droppedPacketsLogged = true
@@ -2576,12 +2611,12 @@ private class AudioRenderer(
         if (queue.isEmpty()) {
             droppedPacketsLogged = false
         }
-        val rtp = packet.rtp
+        val payload = packet.payload
         val timestampUs = sampleTimestampUs(packet.sample)
         when (format.codec) {
-            AudioCodecKind.LPCM -> writePcm(byteSwapS16(rtp.copyOfRange(12, rtp.size)))
+            AudioCodecKind.LPCM -> writePcm(byteSwapS16(payload))
             AudioCodecKind.AAC_LC -> {
-                val accessUnit = rtp.copyOfRange(12, rtp.size)
+                val accessUnit = payload
                 if (accessUnit.isNotEmpty()) {
                     if (!firstAacPayloadLogged) {
                         firstAacPayloadLogged = true
@@ -2597,7 +2632,7 @@ private class AudioRenderer(
                 }
             }
             AudioCodecKind.OPUS -> {
-                val accessUnit = rtp.copyOfRange(12, rtp.size)
+                val accessUnit = payload
                 if (accessUnit.size < MIN_OPUS_PACKET_BYTES) {
                     shortOpusPackets++
                     if (!firstOpusShortPacketLogged) {

@@ -35,19 +35,23 @@ internal object BydClusterBridge {
     private var guidanceActive = false
     private var mapShown = false
 
+    fun available(appContext: Context): Boolean = findAdapter(appContext) != null || factoryAvailable(appContext)
+
+    private fun findAdapter(appContext: Context) = BydAmapAdapter.find { installed(appContext, it) }
+
+    // Optional vendor SDK, probed without initialization only in the factory-test app.
+    @android.annotation.SuppressLint("PrivateApi")
+    private fun factoryAvailable(appContext: Context): Boolean =
+        appContext.packageName.endsWith(".hudtest") && runCatching {
+            Class.forName("android.hardware.bydauto.instrument.BYDAutoInstrumentDevice", false, appContext.classLoader)
+        }.isSuccess
+
     fun initialize(appContext: Context) = synchronized(lock) {
         if (context != null) return@synchronized
         context = appContext.applicationContext
-        adapter = BydAmapAdapter.find { packageName ->
-            try {
-                appContext.packageManager.getPackageInfo(packageName, 0)
-                true
-            } catch (_: PackageManager.NameNotFoundException) {
-                false
-            }
-        }
+        adapter = findAdapter(appContext)
         available = adapter != null
-        if (!available && appContext.packageName.endsWith(".hudtest")) {
+        if (!available && factoryAvailable(appContext)) {
             factory = BydFactoryNavigationOutput(appContext.applicationContext)
             available = true
         }
